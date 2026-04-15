@@ -1,0 +1,94 @@
+// Each #kernel tells which function to compile; you can have many kernels
+#pragma kernel CalculateMotionOffsets
+
+// Create a RenderTexture with enableRandomWrite flag and set it
+// with cs.SetTexture
+StructuredBuffer<float3> _InitVertices;
+RWStructuredBuffer<float3> _DeformedVertices;
+
+//material variables
+float3 _Velocity;
+float3 _Centroid;
+int _VertexCount;
+float _Smear; //will control degree of offset along the velocity vector
+
+//impact variables
+float _PreImpactIntensity;
+float _PostImpactIntensity;
+float3 _ImpactPoint;
+float3 _ImpactNormal;
+float _MaxSquish;
+float _TrailTaper;
+
+
+[numthreads(64,1,1)]
+void CalculateMotionOffsets (uint3 id : SV_DispatchThreadID)
+{
+    if ((int)id.x >= _VertexCount) return; //redundant thread outside vertices, return
+
+    float3 basePos = _InitVertices[id.x]; //current vertex, base position
+
+    float speed = length(_Velocity);
+    float3 vDir = speed > 0.001 ? _Velocity / speed : float3(0, 1, 0); //physics framerate mismatch patch jank
+
+    float delta = dot(basePos - _Centroid, vDir); //* 2.0; if radius 0.5
+    float normalizedDelta = clamp(delta, -1.0, 1.0); //clamp instead of normalize (from paper) for now
+
+    //impact squash displacements
+    float squishIntensity = max(_PreImpactIntensity, _PostImpactIntensity);
+
+    // s lerps from 1.0 (round) to maxsquish based on intensity above
+    float s = lerp(1.0, _MaxSquish, squishIntensity);
+    float sInv = 1.0 / sqrt(s);
+
+    float3 squishOffset = basePos - _Centroid; 
+    float3 parallelToNormal = dot(squishOffset, _ImpactNormal) * _ImpactNormal;
+    float3 perpendicularToNormal = squishOffset - parallelToNormal;
+
+    // uses s to squish outwards (perpendicular to impact plane normal), and inversed s for squish towards the impact
+    float3 squishedPos = _Centroid + (parallelToNormal * s) + (perpendicularToNormal * sInv);
+
+    float3 deformedPos = squishedPos;
+
+    // traling verticies with delta < 0
+    if (normalizedDelta < 0)
+    {
+        float smearAmount = abs(normalizedDelta) * speed * _Smear;
+        float3 noImpactSmear = -vDir * smearAmount;
+
+        float3 taperOffset = squishedPos - _Centroid; //offset vector from centroid
+        float3 paralellToVel = dot(taperOffset, vDir) * vDir;
+        float3 perpendicularToVel = taperOffset - paralellToVel;
+
+        float speedFactor = clamp(speed, 0.0, 1.0);
+        float3 taperSmear = -perpendicularToVel * abs(normalizedDelta) * _TrailTaper * speedFactor;
+
+        float3 normalSmear = noImpactSmear + taperSmear;
+
+
+        if (_PostImpactIntensity > 0.0) {
+            float3 backToWall = _ImpactPoint - squishedPos; //pull back towards the impact point
+            float3 stuckToWallSmear = backToWall * abs(normalizedDelta);
+
+            float3 blendedSmear = lerp(normalSmear, stuckToWallSmear, _PostImpactIntensity);
+            deformedPos += blendedSmear;
+        }
+        else {
+            deformedPos += normalSmear;
+        }
+    }
+
+    // leading verticies with delta > 0
+    else if (normalizedDelta > 0) {
+        if (_PreImpactIntensity > 0.0) {
+            float3 distanceToImpact = _ImpactPoint - squishedPos;
+            deformedPos += distanceToImpact * normalizedDelta * (_PreImpactIntensity * 3.0);
+
+            float toWall = dot((deformedPos - _ImpactPoint), _ImpactNormal);
+            if (toWall < 0) {
+                deformedPos -= _ImpactNormal * toWall;
+            }
+        }
+    }
+    _DeformedVertices[id.x] = deformedPos; //save deformed vertex pos to send to frag/vertex shader
+}
